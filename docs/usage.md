@@ -1,6 +1,6 @@
 # Usage
 
-How to build firnfs, make and mount a filesystem, keep one running, work with volumes, run containers on it, and tune a mount.
+How to build firnfs, make and mount a filesystem, keep one running, run it from a container image, work with volumes, run containers on it, and tune a mount.
 
 ## Build
 
@@ -8,7 +8,13 @@ How to build firnfs, make and mount a filesystem, keep one running, work with vo
 $ cargo build --release
 ```
 
-The binary is `target/release/firnfs`. Running it needs `fusermount3` on `PATH`. Checking the proofs is separate and optional: see [proof.md](proof.md).
+The binary is `target/release/firnfs`. root mounts with it alone. Anyone else needs `fusermount3` on `PATH`, which mounts for users who may not. Checking the proofs is separate and optional: see [proof.md](proof.md).
+
+```console
+$ cargo static
+```
+
+builds the same program with libc linked in: one file that runs where no libc is, as in [its container image](#docker), and where another one is. It needs the system's static libc, which Debian and Ubuntu have in `libc6-dev`.
 
 ## Commands
 
@@ -23,8 +29,10 @@ The binary is `target/release/firnfs`. Running it needs `fusermount3` on `PATH`.
 | `firnfs apply <mountpoint> <volume> < layer.tar` | Unpacks a tar into a volume as an image layer, whiteouts included, without a request per file |
 | `firnfs usage <mountpoint> <volume>` | Prints how many files and directories a volume made or changed since it was forked, and the bytes it wrote for them |
 | `firnfs check <image or mountpoint>` | Reads every block, compares it with its checksum, and names what is damaged |
+| `firnfs upgrade <mountpoint>` | Puts the program that is now where the server was started from in the server's place, without unmounting |
 | `firnfs stats <mountpoint>` | Prints how many requests of each kind the mount has served, and the time the server spent in them |
 | `firnfs probe <image>` | Measures the device and prints values for the tuning options |
+| `firnfs version` | Prints its version |
 
 ## Volumes
 
@@ -59,7 +67,7 @@ $ zcat layer.tar.gz | firnfs apply /mnt/firn 4
 
 `apply` writes the tar to `/mnt/firn/4.tar`, a write-only file that is not listed, and the server unpacks it as containerd would unpack a layer. It works on a volume nothing has looked into yet, and the volume answers `EBUSY` to everything else until the stream ends. See [design.md](design.md#layers-as-streams).
 
-Mounted by root, the filesystem serves other users and allows setuid files, as a container's root needs, raises the kernel's read-ahead for the mount from 128 KiB to 1 MiB, and lifts the kernel's 1% cap on dirty pages for the mount. Mounted by anyone else it is `nosuid,nodev` and private to that user.
+Mounted by root, the filesystem serves other users and allows setuid files, as a container's root needs, raises the kernel's read-ahead for the mount from 128 KiB to 1 MiB, and lifts the kernel's 1% cap on dirty pages for the mount. If the server itself runs under a memory limit, the cap is a quarter of that limit instead: programs under the same limit could otherwise fill it with dirty pages that the server then has no memory to write back. The limit is read when the mount is made, so set it before. Mounted by anyone else it is `nosuid,nodev` and private to that user.
 
 ## A filesystem that is always there
 
@@ -87,10 +95,22 @@ As a systemd service, in the foreground, so that systemd sees its messages and i
 [Service]
 Type=notify
 ExecStart=/usr/local/bin/firnfs mount /dev/nvme1n1 /srv --volume 1
+ExecReload=/usr/local/bin/firnfs upgrade /srv
 TimeoutStopSec=60
 ```
 
 Every option can be given as `--name value` or as `-o name=value`. The usual ones of mount(8), such as `ro`, `noexec`, `nodev` and `noatime`, go to the kernel.
+
+### Upgrading
+
+```console
+$ install target/release/firnfs /usr/local/bin/firnfs
+$ firnfs upgrade /srv
+```
+
+The server becomes the program that is now at the path it was started from. Programs with files open on the mount go on, after a wait of about 25 ms, or 1 ms for every thousand files if there are many. The options are those the filesystem was mounted with.
+
+If it cannot be done the server goes on as it was, and the command says why: the program at the path is of a version that cannot take over, it is gone, it is on the filesystem it would serve, or a volume is taking a tar stream. A new version of the on-disk format needs an unmount in any case.
 
 ### Stopping
 
@@ -99,6 +119,8 @@ Every option can be given as `--name value` or as `-o name=value`. The usual one
 SIGTERM, SIGINT and SIGHUP commit, then detach the mount point. Programs with files open there keep them, and the server ends when the last one is closed. A second signal commits and ends it at once, and those programs lose the filesystem.
 
 Run as root, the server sets its `oom_score_adj` to -1000 unless it was given another. Killed for memory it would take every program on the mount with it.
+
+A server that is killed leaves its mount behind, and everything there fails with `ENOTCONN`. The next `firnfs mount` at that place unmounts it first and says so. Programs that had files open have lost them.
 
 ### Checking
 
@@ -116,23 +138,87 @@ A sealed volume does not change, so any tool that copies files gets one moment o
 
 An image can be copied as a file only while it is not mounted.
 
+## Docker
+
+The image holds two static programs and nothing else: `/firnfs`, which it starts, and `/firnfs-snapshotter` for [containerd](#containerd). No image is published yet, so make it from a checkout:
+
+```console
+$ cargo static
+$ (cd snapshotter && CGO_ENABLED=0 go build -o ../target/release/firnfs-snapshotter .)
+$ docker build -t firnfs -f release/Dockerfile target/release
+```
+
+`release/build.sh` builds the two programs the way a release has them: see [release.md](release.md).
+
+Make a filesystem and serve it:
+
+```console
+$ mkdir -p /srv/firn
+$ docker run --rm -v /var/lib/firnfs:/data firnfs mkfs /data/disk.img 64G
+$ docker run -d --name firnfs --restart unless-stopped --network none \
+      --device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor=unconfined \
+      --security-opt seccomp=unconfined --cap-add SYS_NICE --cap-add SYS_RESOURCE \
+      -v /var/lib/firnfs:/data \
+      --mount type=bind,src=/srv,dst=/srv,bind-propagation=rshared \
+      firnfs mount /data/disk.img /srv/firn
+$ ls /srv/firn
+0  1
+```
+
+The mount is made in the container and reaches the host through `/srv`, which is bound with `rshared`. That takes a shared mount on the host, as `/` is under systemd, and Docker says so if it is not. Bind the directory above the mount point, not the mount point: after a server was killed Docker starts no container on a path with a dead mount, and with the directory above it the next server [takes the place](#stopping).
+
+For a block device, give `--device /dev/nvme1n1` in place of the `/data` volume, to `mkfs` and to `mount`.
+
+This table shows what each privilege is for. `--privileged` gives all of them, and every device.
+
+| Option | What needs it | Without it |
+| --- | --- | --- |
+| `--device /dev/fuse` | The kernel's end of the filesystem | The server does not start |
+| `--cap-add SYS_ADMIN` | `mount` | The server does not start |
+| `--security-opt apparmor=unconfined` | `mount`, which Docker's AppArmor profile forbids whatever the capabilities | The server does not start, where AppArmor is on |
+| `--security-opt seccomp=unconfined` | io_uring, which Docker's seccomp profile forbids | Requests go over `/dev/fuse`: see [io_uring](#io_uring) |
+| `--cap-add SYS_NICE` | The scheduling class of the queue threads | Small-file work takes two to four times as long on a machine with idle cores |
+| `--cap-add SYS_RESOURCE` | `oom_score_adj` of -1000, and writes that never wait for dirty pages of the mount itself | The server can be killed for memory before the programs it serves |
+
+A filesystem is part of what its users trust, wherever its server runs. The container delivers the program and is not a boundary around it.
+
+Other containers get volumes as directories. Start them once the mount is there.
+
+```console
+$ docker exec firnfs /firnfs seal /srv/firn 1
+$ docker exec firnfs /firnfs fork /srv/firn 1
+2
+$ docker run --rm -v /srv/firn/2:/work alpine touch /work/file
+```
+
+To upgrade without unmounting, put the new program where the server was started from. Build the image again too, so that a container made later starts with the same program.
+
+```console
+$ docker cp target/release/firnfs firnfs:/firnfs
+$ docker exec firnfs /firnfs upgrade /srv/firn
+```
+
+`docker stop` is the SIGTERM of [Stopping](#stopping): the mount point is detached and the server ends when the last file on it is closed. Docker kills it 10 seconds later if it has not, unless `--stop-timeout` gives it longer.
+
+`suites/image.sh` does all of the above with an image made from the programs it is given.
+
 ## containerd
 
 Run the snapshotter beside a mounted filesystem and name it in containerd's configuration:
 
 ```
 go build -o firnfs-snapshotter ./snapshotter
-firnfs-snapshotter -mount /mnt/firn -root /var/lib/firnfs-snapshotter -address /run/firnfs-snapshotter.sock
+firnfs-snapshotter -mount /mnt/firn
 
 # /etc/containerd/config.toml
 [proxy_plugins.firnfs]
   type = "snapshot"
-  address = "/run/firnfs-snapshotter.sock"
+  address = "/run/firnfs/snapshotter.sock"
 
 # The same socket unpacks layers: each goes to its volume as one stream.
 [proxy_plugins.firnfs-layers]
   type = "diff"
-  address = "/run/firnfs-snapshotter.sock"
+  address = "/run/firnfs/snapshotter.sock"
 [plugins."io.containerd.service.v1.diff-service"]
   default = ["firnfs-layers", "walking"]
 
@@ -146,6 +232,19 @@ firnfs-snapshotter -mount /mnt/firn -root /var/lib/firnfs-snapshotter -address /
 ctr images pull --snapshotter firnfs docker.io/library/alpine:latest
 ctr run --rm -t --snapshotter firnfs docker.io/library/alpine:latest demo sh
 ```
+
+The [image](#docker) has the snapshotter too. It runs beside the server's container and needs no privilege:
+
+```console
+$ docker run -d --name firnfs-snapshotter --restart unless-stopped --network none \
+      --entrypoint /firnfs-snapshotter \
+      -v /run/firnfs:/run/firnfs -v /run/containerd:/run/containerd \
+      -v /var/lib/firnfs-snapshotter:/var/lib/firnfs-snapshotter \
+      --mount type=bind,src=/srv,dst=/srv,bind-propagation=rslave \
+      firnfs -mount /srv/firn
+```
+
+The mount point has to be at the same path in this container and on the host, because containerd binds the paths the snapshotter names. `rslave` lets the mount of a server that starts later reach the container. `release/build.sh` builds firnfs on a snapshotter that runs this way.
 
 Prepare is a fork, Commit is a seal, Remove is a drop, and a snapshot reaches the runtime as a bind mount of its volume's directory. The `firnfs-layers` plugin reads a layer from containerd's content store, at the socket `-containerd` names, and writes it to the volume's `.tar` file ([design.md](design.md#layers-as-streams)). For a snapshot that is not a firnfs volume it declines, and containerd's own unpacker, `walking`, takes over. Leave the plugin out and every layer is unpacked file by file through the mount, which works and is slower. A container's root is then one filesystem with nothing stacked on it, and every container is served from one mount. containerd's snapshotter suite passes.
 
@@ -198,7 +297,7 @@ Requests travel over `/dev/fuse` by default. On Linux 6.14 or later the kernel c
 echo Y > /sys/module/fuse/parameters/enable_uring
 ```
 
-firnfs uses io_uring when the kernel offers it. If the kernel does not, or a queue cannot be set up, it stays on `/dev/fuse`. With `--io-uring` it fails instead.
+firnfs uses io_uring when the kernel offers it and lets the server make a ring. If the kernel does not offer it, or a seccomp profile or the sysctl `kernel.io_uring_disabled` forbids the ring, requests stay on `/dev/fuse` and the server says which it was. With `--io-uring` it fails instead.
 
 ### Tuning
 

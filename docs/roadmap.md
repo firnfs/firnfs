@@ -18,7 +18,7 @@ The format is not fixed, and less of it needs fixing than it seems. A checkpoint
 
 ## Trust
 
-1. A server that can be replaced. If the server dies, every program on the mount loses its files, and an upgrade is an unmount. The kernel can hand a mount to a new server: a process that only holds the descriptor keeps it alive, and Linux 6.9 and later send unanswered requests again (`FUSE_NOTIFY_RESEND`). Two things are missing here. The numbers the kernel knows files by are drawn from a counter and would have to follow from volume and inode. And up to 50 ms of changes the kernel has seen answered are only in the server's memory: they would have to be in the image's pages before the answer, which costs a write per change, or in memory that outlives the process.
+1. A server that can be killed. An upgrade and a panic in a handler keep the mount ([design.md](design.md#another-server-under-a-mount)); a kill or a fault does not. A second process that holds the descriptors would keep the mount alive, and what a server knows alone would have to be in memory they share as it changes: the operations not committed, the data not written, the table of kernel ids, and which request was applied but not answered. Over `/dev/fuse` Linux 6.9 and later send unanswered requests again (`FUSE_NOTIFY_RESEND`). Over io_uring a request that meets the death of its thread fails with `ECANCELED`, which is the kernel's to change.
 2. Growing a filesystem. The head records the size the layout was made for and a mount refuses any other.
 3. A long time under real load: weeks, many cores, terabytes, bare metal, drives without power-loss protection. The suites run for minutes to hours on one small virtual machine with a virtual disk.
 4. A salvage tool that reads what it can from an image recovery refuses.
@@ -42,7 +42,7 @@ POSIX is the boundary ([limits.md](limits.md)). What it requires and firnfs does
    2. A proved codec for one volume as its difference from its parent: a node records the last volume that changed it, so that is the nodes it owns and the inodes it removed. The planner and its failure go.
    3. A sealed volume's encoding written once, into data blocks, as blocks that name their children by address and digest. A mount reads the root and loads the rest when asked.
 2. A lock per volume, and a commit that one tenant's `fsync` does not make every tenant pay for.
-3. Block maps as runs, so a file laid out in one piece costs one entry in memory, not 16 bytes per block. Directory tables that share structure the way the node map does, so the first change to a large directory in a fork copies a path.
+3. Block maps as runs, so a file laid out in one piece costs one entry in memory, not 16 bytes per block.
 4. Quotas. A volume's usage is a comparison with its parent today; a limit needs a running count.
 
 ## For sandboxes and containers
@@ -52,7 +52,8 @@ POSIX is the boundary ([limits.md](limits.md)). What it requires and firnfs does
 3. A volume sent as its difference from its parent, and received on another host. It is the codec of step 2 under Scale with a digest on it. Image distribution and backup follow.
 4. A volume read out as a stream. A layer goes in as one tar stream today ([design.md](design.md#layers-as-streams)); committing a container as a layer, and a build that exports one, still walk the mount file by file. The same file that takes a tar can give one, of the volume or of its difference from its parent.
 5. A stream into a volume that is in use. Today the kernel must hold nothing of the volume. With a message to the kernel for every changed name a live sandbox could take an archive the same way.
-6. Wider workloads on the snapshotter: image builds, many replicas of one image with memory measured, Docker and Kubernetes, rootless containers.
+6. Wider workloads on the snapshotter: image builds, many replicas of one image with memory measured, Kubernetes, rootless containers.
+7. A Docker container's root on firnfs. Docker containers get volumes today ([usage.md](usage.md#docker)). Docker 29 keeps images in a containerd snapshotter, so the one here may serve it as it serves containerd. This is not tried.
 
 ## Performance
 
@@ -81,12 +82,14 @@ Most of the distance to ext4 on small files is requests the protocol sends and f
 7. Extent maps: the server tells the kernel where a file's blocks are and the kernel reads and writes them itself. Reads and writes of file data then never reach the server, and forks share cached pages block by block. Work on this exists for block devices; its state is not checked here.
 8. Keep a file's block count across a close that wrote nothing. Under the writeback cache every `close` drops it (`fuse_flush`), so the next `stat` of that file is a request. A cached Python start sends 160 requests for attributes, one per file it opens, and this is our reading of why.
 9. Let a server say it has no ioctls for files. Python asks every file it opens whether it is a terminal, which is a round trip here and a constant on a kernel filesystem.
+10. Send the message that a file is closed outside the limit on background requests. It waits behind cached writes today, and a removed file keeps its blocks until it is answered.
+11. Let a server put a request aside over io_uring and take the next one in its place. A write that waits for the device keeps one of a core's four places today: see [limits.md](limits.md#concurrency).
 
 ### Fewer and cheaper requests
 
 1. A commit in one device write. Today a commit of a small write puts three things in three places, the data, the log's tail and a head, and flushes. Here one region written and flushed takes 44 to 53 µs and three take 61 to 80, and the server's `fsync` takes about 110. The commit record can go at the end of the log write, chained by digest to the one before, in place of the head, and a small write's data can go into the log beside its record and move to a block of its own at the next checkpoint. A database commit is then one sequential write and a flush, which is what it is on ext4. It changes what a head means and rewrites the crash proofs, about 2,000 lines.
 2. `copy_file_range` as shared blocks, so a copy of a large file inside a volume costs what a fork does and takes no space.
-3. The server's time per request, 2 to 3 µs for a create or an unlink and 3 to 5 for a small write. An edit takes a node out of the map and puts it back, and a directory's table is a tree of small allocations.
+3. The server's time per request, 2 to 3 µs for a create or an unlink and 3 to 5 for a small write. An edit takes a node out of the map and puts it back.
 4. One copy per read. The device read fills a buffer that is then copied into the reply.
 
 ### In the store
@@ -102,5 +105,9 @@ Each follows from [the hardware assumed](design.md#hardware-assumed):
 The kernel has io_uring for FUSE off by default, and over `/dev/fuse` an empty create takes about 100 µs here where io_uring takes 16: the kernel hands a request to whichever server thread has waited longest, on whatever core that is. Nothing the server controls was found to change this. The mount says so when it falls back.
 
 ## Housekeeping
+
+No release is published. The `publish` and `release` jobs ([release.md](release.md)) run only in `firnfs/firnfs` and have not run. Their steps were tried once on a fork short of two calls: the image went to a registry inside the job, not to `ghcr.io`, and the release was made as a draft with its five files and deleted, not published. Starting a build from a release's image has not run either: until there is a release, the build starts from an image made on its runner.
+
+The ageing suite bounds the memory the server holds, which fragments move by a factor of four in a quarter of an hour ([limits.md](limits.md#test-suites)). If the server reported the bytes its allocator has in use, the suite could require those back after every round.
 
 The volume, overlayfs and `/usr` tables in [performance.md](performance.md) come from scripts run by hand. `bench/cases.sh` and the container test reproduce the others.

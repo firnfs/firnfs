@@ -7,6 +7,7 @@ pub mod device;
 
 use std::fs::{self, OpenOptions};
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
@@ -35,6 +36,88 @@ pub struct Bench {
     pub image: PathBuf,
     pub server: Option<Child>,
     pub options: &'static [&'static str],
+    /// where the server's messages go, if not to a file beside the image
+    pub said: Option<PathBuf>,
+    /// the server runs in this one
+    pub group: Option<Group>,
+    /// the server's
+    pub program: PathBuf,
+    /// a system call the server is refused, as a container's seccomp
+    /// profile refuses some
+    pub denied: Option<libc::c_long>,
+}
+
+/// EPERM for `call` in what the command starts
+fn deny(command: &mut Command, call: libc::c_long) {
+    let step = |code: u32, jf, k| libc::sock_filter {
+        code: code as u16,
+        jt: 0,
+        jf,
+        k,
+    };
+    // the number of the call is the first word the filter sees
+    let filter = [
+        step(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0),
+        step(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, 1, call as u32),
+        step(
+            libc::BPF_RET | libc::BPF_K,
+            0,
+            libc::SECCOMP_RET_ERRNO | libc::EPERM as u32,
+        ),
+        step(libc::BPF_RET | libc::BPF_K, 0, libc::SECCOMP_RET_ALLOW),
+    ];
+    let install = move || {
+        let program = libc::sock_fprog {
+            len: filter.len() as u16,
+            filter: filter.as_ptr().cast_mut(),
+        };
+        // SAFETY: the filter outlives both calls
+        let done = unsafe {
+            libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0
+                && libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &program) == 0
+        };
+        done.then_some(()).ok_or_else(std::io::Error::last_os_error)
+    };
+    // SAFETY: two plain system calls between fork and exec
+    unsafe { command.pre_exec(install) };
+}
+
+/// a control group with a limit on memory
+pub struct Group(PathBuf);
+
+impl Group {
+    /// None: not root, or this machine has none
+    pub fn limited(name: &str, bytes: u64) -> Option<Group> {
+        let name = format!("firnfs-{name}-{}", std::process::id());
+        let own = fs::read_to_string("/proc/self/cgroup").ok()?;
+        let old = own.lines().find_map(|line| line.split_once(":memory:"));
+        let (group, limit) = match old {
+            Some((_, path)) => {
+                let above = Path::new("/sys/fs/cgroup/memory").join(path.trim_start_matches('/'));
+                (above.join(name), "memory.limit_in_bytes")
+            }
+            None => (Path::new("/sys/fs/cgroup").join(name), "memory.max"),
+        };
+        fs::create_dir(&group).ok()?;
+        let group = Group(group);
+        fs::write(group.0.join(limit), bytes.to_string()).ok()?;
+        Some(group)
+    }
+
+    pub fn command(&self, program: &str) -> Command {
+        let mut inside = Command::new("sh");
+        inside
+            .args(["-c", "echo $$ > \"$0\" && exec \"$@\""])
+            .arg(self.0.join("cgroup.procs"))
+            .arg(program);
+        inside
+    }
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir(&self.0);
+    }
 }
 
 impl Bench {
@@ -61,6 +144,10 @@ impl Bench {
             root,
             server: None,
             options: &[],
+            said: None,
+            group: None,
+            program: env!("CARGO_BIN_EXE_firnfs").into(),
+            denied: None,
         })
     }
 
@@ -83,10 +170,19 @@ impl Bench {
     }
 
     pub fn control(&self, verb: &str, vol: u64) -> Result<String, String> {
+        self.ask(&[verb], &[&vol.to_string()])
+    }
+
+    /// another server under the same mount
+    pub fn upgrade(&self) -> Result<String, String> {
+        self.ask(&["upgrade"], &[])
+    }
+
+    fn ask(&self, verb: &[&str], args: &[&str]) -> Result<String, String> {
         let done = Command::new(env!("CARGO_BIN_EXE_firnfs"))
-            .arg(verb)
+            .args(verb)
             .arg(self.top())
-            .arg(vol.to_string())
+            .args(args)
             .output()
             .unwrap();
         let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_string();
@@ -108,9 +204,12 @@ impl Bench {
         let said = OpenOptions::new()
             .create(true)
             .append(true)
-            .open(self.root.join("said"))
+            .open(self.said.as_deref().unwrap_or(&self.root.join("said")))
             .unwrap();
-        let mut server = Command::new(env!("CARGO_BIN_EXE_firnfs"));
+        let mut server = match &self.group {
+            Some(group) => group.command(&self.program.to_string_lossy()),
+            None => Command::new(&self.program),
+        };
         server
             .arg("mount")
             .arg(&self.image)
@@ -118,10 +217,14 @@ impl Bench {
             .args(MOUNT_OPTIONS.unwrap_or_default().split_whitespace())
             .args(self.options)
             .stderr(said);
+        if let Some(call) = self.denied {
+            deny(&mut server, call);
+        }
         self.server = Some(server.spawn().unwrap());
         let device = fs::metadata(&self.root).unwrap().dev();
         let deadline = Instant::now() + Duration::from_secs(10);
-        while fs::metadata(self.top()).unwrap().dev() == device {
+        // not to be asked at all: the mount of a server that was killed
+        while fs::metadata(self.top()).is_ok_and(|on| on.dev() == device) {
             assert!(Instant::now() < deadline, "mount did not appear");
             std::thread::sleep(Duration::from_millis(10));
         }

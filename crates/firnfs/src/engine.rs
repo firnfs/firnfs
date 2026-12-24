@@ -2,8 +2,11 @@
 
 pub mod check;
 mod compact;
+mod pace;
+mod turns;
 mod upkeep;
 
+use crate::attr::errno;
 use crate::handles::{Handles, Key, Room};
 use crate::log::say;
 use crate::Failure;
@@ -11,19 +14,20 @@ use firn_core::disk::{image_offset, Fault, FileDisk, Reader};
 use firn_core::model::{Edit, Error, Ino, Link, Op, Vol, BLOCK, ROOT};
 use firn_core::store::{heal, Store, StoreError, REMOVAL_KEEPS};
 use firn_core::stored::{StoredEdit, StoredOp};
-use firn_core::tree::{Block, Body, Node, Volume};
-use firn_fuse::Kernel;
+use firn_core::tree::{Block, Body, File, Node, Volume};
+use firn_fuse::{waited, Errno, Kernel, LATER};
+use pace::Pace;
 use std::collections::BTreeSet;
 use std::io;
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::{
     Arc, LockResult, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard,
     TryLockError, TryLockResult,
 };
-use std::thread;
 use std::time::{Duration, Instant};
+use turns::Turns;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum Durability {
@@ -38,12 +42,12 @@ pub struct Engine {
     state: RwLock<State>,
     /// taken under `state`: no kernel reference appears before reap
     handles: Mutex<Handles>,
-    /// held across a commit: one batch in flight
-    committing: Mutex<()>,
+    turns: Turns,
     durability: Durability,
     /// see `Engine::key`
     shared: bool,
     reader: Reader,
+    pace: Arc<Pace>,
     epoch: Arc<Epoch>,
     /// wakes the compactor
     due: SyncSender<()>,
@@ -67,13 +71,29 @@ pub struct State {
     released: u64,
     /// blocks `fallocate` was promised and no write has taken yet
     promised: u64,
+    /// of them, what a write may take: promised to removed files, and
+    /// nothing else moves
+    lent: u64,
     /// nodes of volumes dropped since: it leaves their records out
     unlogged: u64,
     /// removed, and the kernel has not let go of them yet
     lingering: u64,
+    /// the last of them
+    removed: Instant,
+    /// log bytes and `lingering`, and since when they are the same
+    seen: ((u64, u64), Instant),
     /// checkpoints, and nanoseconds every request waited for them
     paused: [u64; 2],
     epoch: Arc<Epoch>,
+}
+
+/// what a server before this one gave out, and the kernel still knows
+#[derive(Default)]
+pub struct Given {
+    pub next_ino: Ino,
+    pub next_vol: Vol,
+    pub dropped: Vec<Vol>,
+    pub handles: Handles,
 }
 
 /// device-dependent, measured by `firnfs probe`
@@ -92,9 +112,16 @@ impl Default for Tuning {
     }
 }
 
-/// how long a removed file may keep its blocks from a writer
-const LINGER: Duration = Duration::from_millis(2);
-const LINGERS: u32 = 10;
+/// a removed file gives its blocks back once the kernel lets go of it.
+/// longest wait of a change for that: a program may have it open for good
+const PATIENCE: Duration = Duration::from_secs(5);
+/// with nothing moving. removed long ago, it is open
+const OPEN: Duration = Duration::from_millis(20);
+/// a cached write gives up before the changes a program waits for: the
+/// kernel sends a few at a time, and may say of a removed file only
+/// after them that it is closed
+const CACHED: Duration = Duration::from_millis(100);
+const WAITED_FOR: Duration = Duration::from_secs(1);
 
 /// a holder is done in microseconds, a sleeper wakes across cores
 const SPIN: Duration = Duration::from_micros(50);
@@ -168,6 +195,7 @@ impl Engine {
         durability: Durability,
         shared: bool,
         tuning: Tuning,
+        given: Given,
     ) -> Result<Arc<Engine>, Failure> {
         let (mut store, reader) = recovered(open)?;
         let epoch = Arc::new(Epoch::default());
@@ -177,23 +205,28 @@ impl Engine {
             .filter_map(|(_, volume)| volume.fs.nodes().last())
             .max()
             .unwrap_or(ROOT)
+            .max(given.next_ino.saturating_sub(1))
             + 1;
         let next_vol = store
             .vols()
             .iter()
             .map(|(vol, _)| vol + 1)
             .max()
-            .unwrap_or(1);
+            .unwrap_or(1)
+            .max(given.next_vol);
         let mut state = State {
             store,
             next_ino,
             next_vol,
-            dropped: BTreeSet::new(),
+            dropped: given.dropped.into_iter().collect(),
             stuck: 0,
             released: 0,
             promised: 0,
+            lent: 0,
             unlogged: 0,
             lingering: 0,
+            removed: Instant::now(),
+            seen: ((0, 0), Instant::now()),
             paused: [0; 2],
             epoch: epoch.clone(),
         };
@@ -201,7 +234,7 @@ impl Engine {
             .map(|(vol, volume)| (vol, !volume.sealed))
             .collect();
         for (vol, _) in vols.iter().filter(|(_, open)| *open) {
-            state.reap_orphans(*vol)?;
+            state.reap_orphans(*vol, &given.handles)?;
         }
         // log replays as found: checkpoint only when due
         if state.due() {
@@ -219,11 +252,12 @@ impl Engine {
         let (due, wake) = sync_channel(1);
         let engine = Arc::new(Engine {
             state: RwLock::new(state),
-            handles: Mutex::default(),
-            committing: Mutex::default(),
+            handles: Mutex::new(given.handles),
+            turns: Turns::default(),
             durability,
             shared,
             reader,
+            pace: Arc::default(),
             epoch,
             due,
             leaving: AtomicBool::new(false),
@@ -267,6 +301,14 @@ impl Engine {
             Fault::Device => StoreError::Io,
             Fault::Damaged(at) => told(vol, ino, StoreError::Damaged(at)),
         })
+    }
+
+    /// what went wrong, in the device's words if it was the device
+    pub fn cause(&self, e: &StoreError) -> String {
+        match (e, self.reader.trouble()) {
+            (StoreError::Io, Some(trouble)) => format!("{e}: {trouble}"),
+            _ => e.to_string(),
+        }
     }
 
     /// shared file: (owner, ino), one kernel inode for all forks
@@ -315,25 +357,65 @@ impl Engine {
             state.reap_if_orphan(vol, ino);
         } else if state.orphan(vol, ino) {
             state.lingering += 1;
+            state.removed = Instant::now();
         }
     }
 
-    /// a file removed just now gives its blocks back when the kernel's
-    /// message arrives: a change refused for space waits a little for it
+    /// a change refused for space comes again while removed files still
+    /// have some, and something moves. `cached`: the file's kernel id, if
+    /// no program waits for the change
     pub fn with_space<T>(
         &self,
-        mut change: impl FnMut(&mut State) -> Result<T, StoreError>,
-    ) -> Result<T, StoreError> {
-        for _ in 0..LINGERS {
-            let mut state = self.lock();
-            match change(&mut state) {
-                Err(StoreError::NoSpace) if state.lingering > 0 => {}
-                done => return done,
+        cached: Option<u64>,
+        change: impl FnOnce(&mut State) -> Result<T, StoreError>,
+    ) -> Result<T, Errno> {
+        let mut state = self.lock();
+        let done = change(&mut state);
+        if matches!(done, Err(StoreError::NoSpace)) && state.lingering > 0 {
+            // its writer is told of an error already
+            let lost = |id| self.handles().refused(id, state.room()).is_some();
+            let limit = match cached {
+                Some(id) if lost(id) => Duration::ZERO,
+                _ if state.removed.elapsed() > WAITED_FOR => OPEN,
+                Some(_) => CACHED,
+                None => WAITED_FOR,
+            };
+            let moves = state.still() < limit || self.pace.held_within(limit);
+            if moves && waited() < PATIENCE {
+                return Err(LATER);
             }
-            drop(state);
-            thread::sleep(LINGER);
+            // what it was in the way of may move now
+            state.seen.1 = Instant::now();
+            if !moves && cached.is_some() && state.lend() {
+                return Err(LATER);
+            }
         }
-        change(&mut self.lock())
+        done.map_err(errno)
+    }
+
+    /// before a write of `len`. false: not yet
+    pub fn admits(&self, len: usize, before: usize) -> bool {
+        self.pace.admits(len, before) || self.passes(len)
+    }
+
+    /// waits until it does, with no lock held
+    pub fn admit(&self, len: usize) {
+        if !self.admits(len, 0) {
+            self.pace.admit(len);
+        }
+    }
+
+    /// true: let in past the window. the kernel says that a removed file
+    /// is closed after the cached writes it sent, and little room is left
+    fn passes(&self, len: usize) -> bool {
+        let state = self.view();
+        let room = state.spare_blocks() * BLOCK as u64;
+        let passes = state.lingering > 0 && room < self.pace.second();
+        drop(state);
+        if passes {
+            self.pace.passes(len);
+        }
+        passes
     }
 
     pub fn fsync(&self) -> Result<(), StoreError> {
@@ -376,6 +458,15 @@ impl State {
         attempt(self)
     }
 
+    /// how long nothing was changed or given back
+    fn still(&mut self) -> Duration {
+        let now = (self.store.log_free(), self.lingering);
+        if self.seen.0 != now {
+            self.seen = (now, Instant::now());
+        }
+        self.seen.1.elapsed()
+    }
+
     /// log bytes since it was last compact, and what a dropped volume's
     /// nodes take in it at least
     fn grown(&self) -> u64 {
@@ -387,27 +478,26 @@ impl State {
     /// ones and kept ones. a parent's stay
     fn letting_go(&self, vol: Vol, ino: Ino, blocks: Range<u64>) -> (u64, u64) {
         let file = |vol| match self.node(vol, ino).map(|node| &node.body) {
-            Some(Body::File(file)) if file.len() > blocks.start * BLOCK => Some(file),
+            Some(Body::File(file)) => Some(file),
             _ => None,
         };
         let Some(own) = file(vol) else {
             return (0, 0);
         };
-        let first = blocks.start as usize;
-        let own = (own.blocks(first)).take((blocks.end - blocks.start) as usize);
-        let below = self.volume(vol).and_then(|volume| file(volume.parent));
-        let below = below.into_iter().flat_map(|below| below.blocks(first));
+        let empty = File::new();
+        let below = (self.volume(vol)).and_then(|volume| file(volume.parent));
+        let below = below.unwrap_or(&empty);
+        let blocks = blocks.start as usize..blocks.end as usize;
         let mut gone = (0, 0);
-        for (own, below) in own.zip(below.map(Some).chain(std::iter::repeat(None))) {
-            if own.is_hole() || below.is_some_and(|below| own.same(below)) {
-                continue;
-            }
-            match own.is_kept() {
-                true => gone.1 += 1,
+        own.changed(below, blocks, |k, own| {
+            if own.is_kept() {
+                gone.1 += 1;
+            } else if !own.is_hole() {
                 // cut in the fork, or not
-                false => gone.0 += below.is_none_or(|below| below.addr != own.addr) as u64,
+                gone.0 += (below.block(k).addr != own.addr) as u64;
             }
-        }
+            ControlFlow::Continue(())
+        });
         gone
     }
 
@@ -419,22 +509,46 @@ impl State {
     /// blocks of the volume's own: written and kept
     fn own_blocks(&self, vol: Vol) -> (u64, u64) {
         let (mut written, mut kept) = (0, 0);
-        let mut count = |block: &Block| {
+        let mut count = |_, block: &Block| {
             written += (block.len > 0) as u64;
             kept += block.is_kept() as u64;
+            ControlFlow::Continue(())
         };
         for (_, was, now) in self.changes(vol) {
             match (was.map(|was| &was.body), now.map(|now| &now.body)) {
                 (Some(Body::File(was)), Some(Body::File(file))) => {
-                    (file.changed(was, 0)).for_each(|(_, block)| count(&block))
+                    file.changed(was, 0..usize::MAX, &mut count)
                 }
-                (_, Some(Body::File(file))) if file.held() > 0 => {
-                    file.blocks(0).for_each(&mut count)
-                }
+                (_, Some(Body::File(file))) => file.each(0..usize::MAX, &mut count),
                 _ => {}
             }
         }
         (written, kept)
+    }
+
+    /// what removed files were promised may go to writes. false: nothing
+    /// that does not already
+    fn lend(&mut self) -> bool {
+        let mut promised = 0;
+        for (vol, _) in self
+            .store
+            .vols()
+            .iter()
+            .filter(|(_, volume)| !volume.sealed)
+        {
+            for (_, _, node) in self.changes(vol) {
+                match node.map(|node| (node.links.is_empty(), &node.body)) {
+                    Some((true, Body::File(file))) => file.each(0..usize::MAX, |_, block| {
+                        promised += block.is_kept() as u64;
+                        ControlFlow::Continue(())
+                    }),
+                    _ => {}
+                }
+            }
+        }
+        let more = promised > self.lent;
+        self.lent = promised;
+        more
     }
 
     /// blocks a write can still get, by a checkpoint or without
@@ -492,7 +606,9 @@ impl State {
         let blocks = off / BLOCK..end.div_ceil(BLOCK);
         let taken = blocks.end - blocks.start;
         let freed = self.letting_go(vol, ino, blocks);
-        if freed.0 + freed.1 < taken && self.spare_blocks() < taken + self.kept_blocks() {
+        let promised = self.promised.saturating_sub(self.lent);
+        let spare = (self.store.free_blocks() + self.released).saturating_sub(promised);
+        if freed.0 + freed.1 < taken && spare < taken + self.kept_blocks() {
             return Err(StoreError::NoSpace);
         }
         self.retrying(|state| state.store.pwrite(vol, ino, off, data, time, fsetid))
@@ -560,9 +676,11 @@ impl State {
         };
         let blocks = from / BLOCK..to.div_ceil(BLOCK);
         let taken = blocks.end - blocks.start;
-        let held = (file.blocks(blocks.start as usize).take(taken as usize))
-            .filter(|block| !block.is_hole())
-            .count() as u64;
+        let mut held = 0;
+        file.each(blocks.start as usize..blocks.end as usize, |_, _| {
+            held += 1;
+            ControlFlow::Continue(())
+        });
         if taken > held && self.spare_blocks() < taken - held + self.kept_blocks() {
             return Err(StoreError::NoSpace);
         }
@@ -585,7 +703,7 @@ impl State {
 
     /// orphans go first: sealed volume could never drop them
     pub fn seal(&mut self, vol: Vol) -> Result<(), StoreError> {
-        self.reap_orphans(vol)?;
+        self.reap_orphans(vol, &Handles::default())?;
         // nobody writes there again
         let kept = match self.promised {
             0 => 0,
@@ -674,18 +792,27 @@ impl State {
             // failure: next mount reaps
             let _ = self.edit(vol, Edit::Reap { ino });
             self.lingering = self.lingering.saturating_sub(1);
+            self.lent = 0;
         }
     }
 
-    /// sealed parent has no orphans: all are among changed nodes
-    fn reap_orphans(&mut self, vol: Vol) -> Result<(), StoreError> {
-        let orphans: Vec<Ino> = (self.changes(vol))
+    /// but for those `held`. sealed parent has no orphans: all are among
+    /// changed nodes
+    fn reap_orphans(&mut self, vol: Vol, held: &Handles) -> Result<(), StoreError> {
+        let (open, orphans): (Vec<Ino>, Vec<Ino>) = (self.changes(vol))
             .filter(|(ino, _, node)| *ino != ROOT && node.is_some_and(|node| node.links.is_empty()))
             .map(|(ino, _, _)| ino)
-            .collect();
+            .partition(|ino| held.holds(Key::Node { vol, ino: *ino }));
+        self.lingering += open.len() as u64;
         orphans
             .into_iter()
             .try_for_each(|ino| self.edit(vol, Edit::Reap { ino }))
+    }
+
+    /// see `Given`
+    pub fn given(&self) -> (Ino, Vol, Vec<Vol>) {
+        let dropped = self.dropped.iter().copied().collect();
+        (self.next_ino, self.next_vol, dropped)
     }
 }
 

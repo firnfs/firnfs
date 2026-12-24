@@ -1,3 +1,5 @@
+mod upgrade;
+
 use crate::attr::{
     attr, errno, file_type, intake_attr, nanos, now, top_attr, PERM_MASK, SPECIAL, TOP_INO,
 };
@@ -6,24 +8,26 @@ use crate::engine::check::Place;
 use crate::engine::{link, Engine, State};
 use crate::handles::{Handles, Key};
 use crate::intake::Intake;
+use crate::stale::{Invalidations, Stale};
 use crate::tally::{Tally, CHECKPOINTS};
 use firn_core::model::{Edit, Error, Ino, Meta, Vol, BLOCK, NAME_MAX, ROOT, XATTR_MAX};
 use firn_core::store::StoreError;
 use firn_core::tree::{Body, Xattrs};
-use firn_fuse::abi::ROOT_ID;
 use firn_fuse::abi::{
     Attr, AttrOut, EntryOut, FallocateIn, GetattrIn, GetxattrIn, InHeader, IoctlOut, OpenOut,
     ReadIn, SetattrIn, StatfsOut, WriteOut, FATTR_ATIME, FATTR_ATIME_NOW, FATTR_CTIME, FATTR_FH,
     FATTR_GID, FATTR_KILL_SUIDGID, FATTR_MODE, FATTR_MTIME, FATTR_MTIME_NOW, FATTR_SIZE, FATTR_UID,
     FOPEN_KEEP_CACHE, GETATTR_FH, WRITE_CACHE, WRITE_KILL_SUIDGID,
 };
-use firn_fuse::{forgets, Errno, Kernel, Op, Out, Serve};
-use std::collections::HashMap;
+use firn_fuse::abi::{ROOT_ID, WRITE};
+use firn_fuse::{forgets, Errno, Kernel, Op, Out, Serve, LATER};
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::Duration;
+pub use upgrade::knock;
+use upgrade::Upgrades;
 
 /// sole writer inside a volume: any TTL is safe
 const TTL: u64 = 3600;
@@ -31,16 +35,9 @@ const TTL: u64 = 3600;
 /// `fh` of a descriptor that can write
 const WRITER: u64 = 1;
 
-/// what the kernel caches and must ask for again
-enum Stale {
-    Name { dir: u64, name: Vec<u8> },
-    Attr { id: u64 },
-}
-
 pub struct Mount {
     engine: Arc<Engine>,
-    /// own thread: kernel may block the sender on a request
-    stale: OnceLock<Mutex<Sender<Stale>>>,
+    stale: Arc<Invalidations>,
     kernel: OnceLock<Kernel>,
     /// last fork or drop: the top directory's mtime
     listed: AtomicU64,
@@ -49,6 +46,7 @@ pub struct Mount {
     intakes: Mutex<HashMap<Vol, Arc<Mutex<Intake>>>>,
     /// `intakes.len()`, read without the lock
     taking: AtomicUsize,
+    upgrades: Upgrades,
 }
 
 /// kernel's limit on a symlink's target
@@ -56,6 +54,9 @@ const LINK_MAX: usize = 4096;
 
 /// kernel's limit
 const XATTR_LIST_MAX: usize = 1 << 16;
+
+/// of one file, as ext4 has it. they are a list
+const NAMES_MAX: usize = 65_000;
 
 /// size 0: answer the length
 fn sized(out: &mut Out, size: u32, answer: &[u8]) -> Result<(), Errno> {
@@ -130,14 +131,27 @@ impl Mount {
             let root = Key::Node { vol, ino: ROOT };
             *engine.handles() = Handles::below(root);
         }
+        Mount::over(engine)
+    }
+
+    /// what a server before this one left. the engine has the handles
+    pub fn resumed(engine: Arc<Engine>, listed: u64, stale: VecDeque<Stale>) -> Mount {
+        let mount = Mount::over(engine);
+        mount.listed.store(listed, Ordering::Relaxed);
+        stale.into_iter().for_each(|stale| mount.stale.add(stale));
+        mount
+    }
+
+    fn over(engine: Arc<Engine>) -> Mount {
         Mount {
             engine,
-            stale: OnceLock::new(),
+            stale: Arc::default(),
             kernel: OnceLock::new(),
             listed: AtomicU64::new(now()),
             tally: Tally::default(),
             intakes: Mutex::default(),
             taking: AtomicUsize::new(0),
+            upgrades: Upgrades::default(),
         }
     }
 
@@ -174,15 +188,16 @@ impl Mount {
         if why(&self.engine.view()).is_none() {
             return Ok(());
         }
-        let last = self.engine.with_space(|state| match why(state) {
+        let last = self.engine.with_space(None, |state| match why(state) {
             Some(libc::ENOSPC) => Err(StoreError::NoSpace),
             why => Ok(why),
         });
-        self.engine.handles().told(id);
-        match last {
-            Ok(None) => Ok(()),
-            Ok(Some(why)) => Err(why),
-            Err(e) => Err(errno(e)),
+        if last != Err(LATER) {
+            self.engine.handles().told(id);
+        }
+        match last? {
+            None => Ok(()),
+            Some(why) => Err(why),
         }
     }
 
@@ -325,6 +340,8 @@ impl Mount {
             Key::Intake { .. } => return Err(libc::ENOTDIR),
         };
         let name = checked(name)?;
+        // for the tests: a bug
+        debug_assert!(name != b"a name that panics");
         let state = self.engine.view();
         let found = match state.store().lookup(vol, dir, name) {
             Ok(found) => found,
@@ -366,13 +383,7 @@ impl Mount {
 
     /// a moment later, from the thread that may wait
     fn forget(&self, what: Stale) {
-        if let Some(stale) = self.stale.get() {
-            let stale = stale
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            // unmounted: nobody listens
-            let _ = stale.send(what);
-        }
+        self.stale.add(what);
     }
 
     fn forget_name(&self, dir: u64, name: &[u8]) {
@@ -555,6 +566,9 @@ impl Mount {
         if before != Some(self.key(target)?) {
             return Err(libc::EXDEV);
         }
+        if (state.node(vol, ino)).is_some_and(|node| node.links.len() >= NAMES_MAX) {
+            return Err(libc::EMLINK);
+        }
         let (at, time) = (link(parent, name), now());
         state
             .edit(vol, Edit::Link { ino, at, time })
@@ -645,7 +659,7 @@ impl Mount {
             libc::FALLOC_FL_ZERO_RANGE => (true, true),
             _ => return Err(libc::EOPNOTSUPP),
         };
-        let done = self.engine.with_space(|state| {
+        self.engine.with_space(None, |state| {
             let len = match state.node(vol, ino).map(|node| &node.body) {
                 Some(Body::File(file)) => file.len(),
                 _ => return Err(StoreError::Fs(Error::IsDir)),
@@ -663,8 +677,7 @@ impl Mount {
                 state.keep(vol, ino, (range.offset, last), time, false)?;
             }
             Ok(())
-        });
-        done.map_err(errno)
+        })
     }
 
     /// None: top directory
@@ -827,7 +840,7 @@ impl Mount {
         out: &mut Out<'_>,
     ) -> Result<(), Errno> {
         let top = self.key(header.nodeid)? == Key::Top;
-        let any = matches!(cmd, control::STATS | control::CHECK);
+        let any = matches!(cmd, control::STATS | control::CHECK | control::UPGRADE);
         if !top && !(header.nodeid == ROOT_ID && any) {
             return Err(libc::ENOTTY);
         }
@@ -874,6 +887,14 @@ impl Mount {
                 };
                 control::answer(&self.engine.check(from))
             }
+            control::UPGRADE => {
+                // as it was before: this one may have failed by the next line
+                let told = self.upgrades.told();
+                if word(data, 0)? != 0 {
+                    self.upgrades.ask();
+                }
+                told.words()
+            }
             control::STATS => {
                 let mut counts = self.tally.counts();
                 counts[CHECKPOINTS] = self.engine.view().paused();
@@ -904,22 +925,26 @@ impl Serve for Mount {
     fn attach(&self, kernel: Kernel) {
         let _ = self.kernel.set(kernel.clone());
         self.engine.attach(kernel.clone());
-        let (stale, all) = channel::<Stale>();
-        if self.stale.set(Mutex::new(stale)).is_ok() {
-            thread::spawn(move || {
-                for stale in all {
-                    // failure: nothing cached, or the TTL ends it
-                    let _ = match stale {
-                        Stale::Name { dir, name } => kernel.forget_name(dir, &name),
-                        Stale::Attr { id } => kernel.forget_attr(id),
-                    };
-                }
-            });
+        let stale = self.stale.clone();
+        thread::spawn(move || stale.send(&kernel));
+    }
+
+    fn admits(&self, opcode: u32, len: usize, before: usize) -> bool {
+        opcode != WRITE || self.engine.admits(len, before)
+    }
+
+    fn admit(&self, opcode: u32, len: usize) {
+        if opcode == WRITE {
+            self.engine.admit(len);
         }
     }
 
     fn served(&self, opcode: u32, took: Duration) {
         self.tally.add(opcode, took);
+    }
+
+    fn panicked(&self) {
+        self.upgrades.ask_after_a_bug();
     }
 
     fn say(&self, text: &str) {
@@ -1014,13 +1039,13 @@ impl Serve for Mount {
                     key => within(key)?,
                 };
                 let fsetid = args.io_flags & WRITE_KILL_SUIDGID == 0;
-                let written = self.engine.with_space(|state| {
+                let cached = (args.io_flags & WRITE_CACHE != 0).then_some(id);
+                let written = self.engine.with_space(cached, |state| {
                     let time = kept_time(state, vol, ino);
                     state.write(vol, ino, args.offset, data, time, fsetid)
                 });
-                if let Err(e) = written {
-                    let why = errno(e);
-                    if args.io_flags & WRITE_CACHE != 0 {
+                if let Err(why) = written {
+                    if cached.is_some() && why != LATER {
                         let room = self.engine.view().room();
                         self.engine.handles().refuse(id, why, room);
                         self.forget(Stale::Attr { id });

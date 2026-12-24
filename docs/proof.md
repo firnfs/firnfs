@@ -4,7 +4,7 @@
 
 ```console
 $ cargo verus verify -p firn-core
-verification results:: 588 verified, 0 errors
+verification results:: 657 verified, 0 errors
 ```
 
 The crate contains no `assume` and no `admit`. What it does take on trust is listed under [Assumptions](#assumptions).
@@ -44,7 +44,8 @@ Together: the bytes under a set-id bit change only at the hands of a caller the 
 - `lookup` and `read` return what the model says (`model/query.rs`, `tree/fs.rs`, `store/store.rs`). A read is two steps, described next.
 - A write at any offset does what `pwrite` does (`model/posix.rs`, `store/posix.rs`). The tree only replaces whole blocks, so the store widens a write to the block edges with the bytes already there, and the proof says the widened write is the one that was asked for.
 - A truncation at any length is one operation of the model. It shortens the entry of the block it ends in and moves no data (`File::resize`). Punching a hole is the same in the middle of a file, up to a block edge (`File::punch`), and allocating a range adds zeros past the end and nothing else (`File::reserve`).
-- A store operation that returns an error has changed nothing, unless the device itself failed (the contracts of `mutate`, `pwrite`, `truncate`, `punch` and `reserve`). A write checks that it applies, puts its data in free blocks that nothing names yet, and only then records it. However many runs the data landed in, it is one record, and a record is applied whole or not at all, so a write cannot stop half way.
+- A store operation that returns an error has changed nothing (the contracts of `mutate`, `pwrite`, `truncate`, `punch` and `reserve`). A write checks that it applies, puts its data in free blocks that nothing names yet, and only then records it. However many runs the data landed in, it is one record, and a record is applied whole or not at all, so a write cannot stop half way.
+- That holds for an error of the device too. After a write or a flush it refused, no change is taken any more, and `lookup`, `size` and `read` go on to return what the model says of the state before (`Store::legible`). Of a commit or a checkpoint that fails half way, no file shows anything.
 
 ### A read in two steps
 
@@ -66,8 +67,8 @@ Together: the bytes under a set-id bit change only at the hands of a caller the 
 ### Data structures
 
 - The nodes of a tree are a persistent 64-way trie that grows a level when an inode number needs it, proved against a plain map (`tree/nodes.rs`). A fork shares the whole trie and a change copies one path, so a fork copies no node.
-- A file's block map is a vector in chunks behind shared pointers, proved against a plain sequence (`tree/blocks.rs`). A copy shares every chunk and a change copies one.
-- The directory map is a hash table proved against a plain map (`tree/names.rs`), for any hash that is a function of the name.
+- A file's block map is a tree of shared pointers without its holes, proved against a plain sequence (`tree/blocks.rs`). A copy shares the root and a change copies one path. The two walks that the checkpoint planner and the accounting use are tested against an ordered map, not proved.
+- A directory is a tree over the hashes of its names, proved against a plain map (`tree/names.rs`) for any hash that is a function of the name. The walk that lists it is tested against an ordered map, not proved.
 - The check a checkpoint runs, that the new log rebuilds the current state, compares a fork with its parent and skips what the two share (`levels_alike_since`). The skipping is proved sound, so the check takes time in what volumes changed.
 
 ## Assumptions
@@ -81,6 +82,7 @@ Together: the bytes under a set-id bit change only at the hands of a caller the 
   - An unflushed write to a head slot leaves the old head, the new one, or bytes whose trailing digest does not match them.
   - A disk's flush reports success only when the flush is done. The store takes that report only through a ticket that names the store and the flush it was cut for.
   - A read returns what was written. Bad media are outside the model, see [Damage](#damage).
+  - A write that fails may leave any bytes in its range and leaves the others alone. A flush that fails changes nothing that is read. `disk/stage.rs` keeps what the device refused in memory for readers. After a failed flush the kernel may in time give back an old block for one it had taken, which is damage and is found by its checksum.
 - `disk/file.rs` implements that model over a file or a block device, and `disk/stage.rs` gathers writes that touch into one. Neither has a proof. A second handle on the same file (`Reader`) reads the bytes the first handle wrote.
 - Five small functions have a contract the verifier does not check: `edit`, `own` and `shared` on `Arc` (`arc.rs`), `blank` and `put` on byte slices (`disk/piece.rs`). Each is a line or two. Others are declared to the verifier without a contract, such as the sums and the planner, and nothing can rest on what they return.
 - BLAKE3, in two ways (`hash.rs`). The `blake3` crate computes it, with no proof. And the proof assumes that two different inputs never have the same digest. That is false as mathematics and is the standard cryptographic assumption: nobody can find such a pair.
@@ -105,7 +107,7 @@ The model has no bit rot, so what firnfs does about it is tested and not proved.
 
 Code with no proof:
 
-- `crates/firn-fuse`, which speaks the FUSE protocol to the kernel.
+- `crates/firn-fuse`, which speaks the FUSE protocol to the kernel, and stops for an upgrade.
 - `crates/firnfs`, the shell: the FUSE request handlers, the lock, the thread that commits and the one that builds checkpoints, the numbers it gives new inodes and volumes, the count of free and promised blocks, the table of what the kernel's ids stand for, and the translation of nodes into attributes and directory listings.
 - `snapshotter/`, a thin Go program.
 - The checkpoint planner (`tree/plan.rs`). It does not need one: the store replays its output and compares the result with the real volumes, so a wrong plan fails the checkpoint and changes nothing.
@@ -126,6 +128,6 @@ The proofs end at the device model on one side and at the store's interface on t
 
 - The crash model (`crates/firn-core/tests/crash.rs`) runs the store on a simulated device that stops at a random call and tears what was not flushed, and compares what recovery returns with a plain map.
 - `crates/firnfs/tests/power.rs` does the same to the whole server through a device that is itself a FUSE file: it loses power at a random write, with unflushed sectors kept, lost or torn. With the flush made a no-op both tests fail at once.
-- `damage.rs` flips bytes under a mount and beside one, `full.rs` fills the device and the log, `server.rs` stops the server.
+- `damage.rs` flips bytes under a mount and beside one, `full.rs` fills the device and the log, `server.rs` stops the server, `upgrade.rs` puts another in its place under programs that must not notice.
 - `mount.rs` compares the mount with a plain directory under random operations, and checks what the shell assumes of the kernel.
 - `suites/` runs other people's tests and programs: see [limits.md](limits.md#test-suites).

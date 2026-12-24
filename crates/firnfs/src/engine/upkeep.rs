@@ -1,12 +1,13 @@
 //! what happens beside requests: commits, and the log's second copy
 
+use super::turns::Turn;
 use super::{release_freed, Engine, State};
 use crate::log::say;
 use firn_core::store::{StoreError, Ticket, TWIN_STEP};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, MutexGuard};
+use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// intervals without a commit until the log is completed at rest
 const QUIET: u32 = 20;
@@ -16,11 +17,8 @@ const STEPS: u32 = 4;
 const STEPS_AT_REST: u32 = 32;
 
 impl Engine {
-    /// one flush in flight
-    pub(super) fn turn(&self) -> MutexGuard<'_, ()> {
-        self.committing
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    pub fn turn(&self) -> Turn<'_> {
+        self.turns.take()
     }
 
     /// flush waits without `state`
@@ -29,19 +27,34 @@ impl Engine {
         self.lock().store.settle(flushed)
     }
 
-    pub fn commit(&self) -> Result<(), StoreError> {
-        let _turn = self.turn();
-        // unhashed data rides first flush, second round commits it
-        for _ in 0..2 {
-            let Some(ticket) = self.lock().store.seal()? else {
-                break;
-            };
-            let partial = ticket.partial();
-            self.land(ticket)?;
-            if !partial {
-                break;
+    /// what was there before flush `since` ended. false: it is on the
+    /// device already
+    fn flush(&self, since: u64) -> Result<bool, StoreError> {
+        let Some(turn) = self.turns.flush(since) else {
+            return Ok(false);
+        };
+        // lock is let go of before the match
+        let ticket = self.lock().store.seal()?;
+        let whole = match ticket {
+            Some(ticket) => {
+                self.pace.flushes();
+                let whole = !ticket.partial();
+                self.land(ticket)?;
+                self.pace.lands();
+                whole
             }
-        }
+            None => {
+                self.pace.rests();
+                true
+            }
+        };
+        turn.landed(whole);
+        Ok(true)
+    }
+
+    pub fn commit(&self) -> Result<(), StoreError> {
+        let since = self.turns.begun();
+        while self.flush(since)? {}
         if self.view().due() {
             // awake already, or at it
             let _ = self.due.try_send(());
@@ -64,10 +77,15 @@ impl Engine {
         Ok(more)
     }
 
+    /// true: nothing long begins any more
+    pub fn leave(&self, leaving: bool) {
+        self.leaving.store(leaving, Ordering::Relaxed);
+    }
+
     /// everything committed, the log twice on the image and known to be:
     /// what goes wrong with the image after this is told as damage
     pub fn rest(&self) -> Result<(), StoreError> {
-        self.leaving.store(true, Ordering::Relaxed);
+        self.leave(true);
         self.commit()?;
         while self.twin()? {}
         self.settle_log()
@@ -111,15 +129,25 @@ impl Engine {
 
     pub(super) fn spawn_upkeep(self: &Arc<Self>, every: Duration) {
         let engine = Arc::downgrade(self);
-        let mut pause = (0, 0);
+        let pace = self.pace.clone();
+        let (mut pause, mut next) = ((0, 0), Instant::now() + every);
         thread::spawn(move || loop {
-            thread::sleep(every);
+            let early = pace.ripens(next);
             let Some(engine) = engine.upgrade() else {
                 return;
             };
-            if let Err(e) = engine.tend(&mut pause) {
+            let done = if early && Instant::now() < next {
+                engine.commit()
+            } else {
+                let done = engine.tend(&mut pause);
+                next = Instant::now() + every;
+                done
+            };
+            if let Err(e) = done {
+                pace.over();
                 say(&format!(
-                    "no more commits, every change from here on fails: {e}"
+                    "{}: every change from here on fails, reads go on. mount again once the device is well",
+                    engine.cause(&e)
                 ));
                 return;
             }

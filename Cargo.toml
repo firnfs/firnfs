@@ -3,13 +3,12 @@ resolver = "2"
 members = ["crates/firn-core", "crates/firn-fuse", "crates/firnfs"]
 
 [workspace.package]
+version = "0.1.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/firnfs/firnfs"
 
-# A server that lost a thread would leave callers waiting for good.
 [profile.release]
-panic = "abort"
 lto = "fat"
 codegen-units = 1
 

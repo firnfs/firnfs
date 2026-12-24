@@ -84,6 +84,30 @@ Each successful operation is appended, encoded, to a pending buffer. A commit ap
 
 The flush runs outside the store. Operations go on meanwhile and collect in the next batch. Their data lands only in free blocks, so it cannot disturb the batch being flushed.
 
+One batch is in flight at a time, but an `fsync` does not wait for a turn to flush. It waits for flushes that begin after it arrived, whoever starts them (`engine/turns.rs`). One is enough if it takes everything pending, and two always are, because what a flush leaves out for [want of a digest](#what-gets-hashed) the next one takes. So callers that arrive during a flush share the ones after it, and none can lose the race for a turn again and again. With a flush of 100 µs, one thread that appends 512 bytes and calls `fsync` does so 4,500 times a second, 16 threads together 20,700 times.
+
+### Writers faster than the device
+
+There is one history, so an `fsync` waits for everything written before it, in any volume. Data goes to free blocks as it arrives, through the host's page cache if the image is a file, and what has piled up there decides how long the next flush takes. Four programs streaming 1 MiB writes made a small `fsync` beside them wait 1.5 to 2.2 s at the median.
+
+So there is a window on the bytes that are written and not flushed, as a network connection has one on what is sent and not acknowledged (`engine/pace.rs`). A write that finds it full waits before it is applied, and a flush that lands lets the next ones in. A flush begins once half a window waits for one, and the other half fills while it runs. The time a flush took sizes the window to what the device takes in 50 ms. One flush widens it by at most a quarter and narrows it by at most three quarters.
+
+The window is never narrower than 8 MiB. Half of that still shows how fast the device is, so writers are back at the device's rate as soon as a device or a server that stood still goes on. Holding writers to an estimated rate does not have this property: a low estimate makes small flushes, and a small flush cannot show that the device is faster.
+
+A write of up to 64 KiB may go over the window by an eighth of it: it adds little, and would otherwise wait as long as a large one. A larger one goes behind those that wait already.
+
+On a modelled device of 400 MB/s, four streams get 397 to 399 MB/s, and a small `fsync` beside them waits 84 ms at the median and 99 at the 99th percentile. Over io_uring it is 102 and 139.
+
+### Requests that wait
+
+A write can wait for the window. A change refused for space can wait for the blocks of a file that was just removed, because the kernel holds on to the file for a moment. Neither keeps a thread that reads `/dev/fuse`. There are eight of them, and if all eight waited, nobody would read the message that ends the wait.
+
+Instead the server says "not now" and has changed nothing. The transport keeps the request and brings it again every 2 ms, from one thread and in the order the requests came (`firn-fuse/src/later.rs`). Beside 32 streams on the device above, a read, a lookup and a create take 0.1 to 0.3 ms at the median.
+
+Over io_uring a request is bound to its place in the queue until it is answered, so its thread waits with it. A core has four of them: see [Concurrency](limits.md#concurrency).
+
+A change waits for space while blocks come back or writes land, and for 5 s at most. There is a circle to avoid. The kernel sends 16 cached writes at a time and says that a file is closed only after the writes it queued before, so 16 writes that wait for the space of a closed and removed file wait for themselves. Two rules prevent it. While removed files hold blocks and there is less room than the device fills in a second, no write waits for the window. And if nothing has moved for 100 ms, cached writes may take what was promised to removed files.
+
 ### Recovery
 
 A crash can leave the new head with only part of its batch. Recovery takes the newest head whose digests match the device, and otherwise the other head, whose batch an earlier flush made durable. It then replays the log. It reads file data only for the newest batch, to check its digest.
@@ -136,7 +160,7 @@ A container host runs many forks of a few sealed volumes. Three things should co
 
 A volume's nodes are a 64-way trie behind shared pointers. A fork takes a reference to its parent's root. A change copies the path to one node and the node. The trie is as deep as the volume's largest inode number needs: four levels of 64 pointers up to 16 million, eleven at most.
 
-A file's node holds its block map in chunks of 512 blocks, shared the same way, so a write copies one chunk. File blocks are never copied: a fork's file names the same extents until a write replaces some of them with new blocks.
+A file's node holds its block map, a tree over block numbers shared the same way. Its leaves hold 256 blocks, which is 1 MiB of file, and its branches are 16 wide, so a write copies one leaf and the few branches above it. A hole is not in the tree: a file of 1 TiB that holds one block has a map with one entry. File blocks are never copied: a fork's file names the same extents until a write replaces some of them with new blocks.
 
 Measured: 1,000 forks of a volume with 30,000 files took 75 microseconds each, most of it the commit, and added no measurable memory. A mount with those 1,000 forks present is ready in 0.14 seconds.
 
@@ -177,7 +201,7 @@ Every request is a round trip to user space, so firnfs lets the kernel answer wh
 
 Over io_uring each core has a queue and four server threads pinned to it, so a request is answered on the core it came from. Each thread has a ring of its own and holds one request at a time. The kernel gives a request to a thread that is waiting for one, so a thread asleep in a flush holds up nobody: with one thread per queue, every request from a core waited for the `fsync` in progress there, whichever tenant it belonged to. Whether the caller then wakes on that core is the scheduler's choice. It sees the core busy with the thread that is writing the reply, and prefers an idle core, which costs an interrupt between cores per request.
 
-So a queue thread runs in the idle scheduling class. A core that runs only idle-class threads counts as idle, the caller is woken on it, and the caller preempts the thread at once. An idle-class thread gets almost nothing while any other task wants its core, so a watchdog reads each serving thread's scheduler statistics ten times a second. A thread that spent half of a period waiting for its core, or was runnable for a whole period and never ran, goes to the normal class at nice -10, where a caller from the root control group still tends to wake in place. It stays there 200 ms, then yields again; each failure in a row doubles the stay, up to 64 s, and a second of yielding without starving resets it. A request that carries 64 KiB or more, or asks to read as much, is served in the normal class and the thread yields again before it replies: over that much work the thread could be kept off its core for a long time, and the caller still wakes in place. Leaving the idle class needs `CAP_SYS_NICE`, so a server without it never enters it. [performance.md](performance.md#the-round-trip) has the measurements.
+So a queue thread runs in the idle scheduling class. A core that runs only idle-class threads counts as idle, the caller is woken on it, and the caller preempts the thread at once. An idle-class thread gets almost nothing while any other task wants its core, so a watchdog reads each serving thread's scheduler statistics every 25 ms. A thread that spent four fifths of a period waiting for its core, or was runnable for a whole period and never ran, goes to the normal class at nice -10, where a caller from the root control group still tends to wake in place. It stays there 200 ms, then yields again; each failure in a row doubles the stay, up to 64 s, and a second of yielding without starving resets it. A thread that has served nothing for a second goes to the normal class too, until its next request: nobody would see it starve. A request that carries 64 KiB or more, or asks to read as much, is served in the normal class and the thread yields again before it replies: over that much work the thread could be kept off its core for a long time, and the caller still wakes in place. Leaving the idle class needs `CAP_SYS_NICE`, so a server without it never enters it. [performance.md](performance.md#the-round-trip) has the measurements.
 
 ### Names and attributes
 
@@ -225,6 +249,25 @@ Two things differ from containerd's applier. A hard link entry leaves the file's
 
 The gain is in [performance.md](performance.md#containers).
 
+## Another server under a mount
+
+`firnfs upgrade` puts another program in the place of the server. The mount stays. Programs on it keep their descriptors, maps, locks and files without a name, and their calls wait meanwhile: 25 ms with few files, 0.33 s with 300,000, which is the time to recover them from the image.
+
+The server does this to itself with `exec`. The process stays, with its number and the descriptors it wants to keep, and nothing else of the old program does.
+
+1. Each thread that serves ends the request it has and takes no other. Requests wait in the kernel.
+2. Everything is committed, as at an unmount.
+3. What the image does not say goes into a memory file: the numbers the kernel knows files by, with its count of lookups for each, the key of the name hash, so that listings go on where they were, the next free inode and volume numbers, and invalidations not sent yet.
+4. The new program starts in the same process, recovers the image, takes over the rest, and serves.
+
+Before step 1 the server runs the program that is to follow and asks whether it knows the format of step 3. A program that does not, or is not there, changes nothing. If a volume is taking a tar stream the upgrade is refused, because the stream is known to one process only.
+
+Over io_uring step 1 takes more. A server thread offers the kernel a place for a request and waits. When a thread goes, a request that arrives in its place just then fails with `ECANCELED`. A small test server under load, killed again and again, did that to a caller at the 34th time; the code is `fuse_uring_send_in_task` in Linux 6.18.44. So no place may be free when the threads go. A child of the server makes one request for each place, from each CPU. They fill the places that are free and wait there like requests of anybody else. The kernel writes requests to the addresses it was given, so the places are in shared memory at a fixed address, where the next program maps them again. It answers what it finds in them first.
+
+A bug that panics while a request is served costs that request, which fails with `EIO`. The server then upgrades itself to the program at its path, at most once a minute, so that what it counts beside the store is counted anew. A panic inside the core ends the server instead, because a change may be half made there.
+
+A server that is killed takes the mount with it. Up to 50 ms of changes that programs were told of are only in its memory, and so are the requests it was serving.
+
 ## Set-id files
 
 A set-uid file lends its owner's identity to whoever runs it. That is the owner's statement about those bytes, so it must not outlive a change to them that the owner did not make.
@@ -249,9 +292,11 @@ A setgid directory passes its group to what is created in it, and the bit to dir
 
 A directory has to answer three things: a lookup by name, a listing that can stop and resume at a 64-bit offset while the directory changes, and both at a cost a hostile tenant cannot raise for everyone else. The last matters here more than on a kernel filesystem, because one server and one lock serve every container.
 
-The table is a map from the hash of a name to the few names with that hash, kept in hash order (`tree/names.rs`). A lookup hashes and searches one small bucket. A listing walks the map in order, and the offset it hands the kernel is the hash it stopped after, so a name that stays in the directory is listed once however much is added or removed around it. Nothing is kept per open directory: opening a directory of 50,000 names took 13.8 ms when each open copied the listing, and takes 57 microseconds now. ext4 lists its indexed directories in hash order and uses the hash as the offset for the same reason, and ZFS does the same with part of the hash and a number that tells colliding names apart.
+The table is a tree over the hashes of the names (`tree/names.rs`). A leaf holds up to 32 names in the order of their hashes, and a branch has sixteen children, one for each value of the next four bits. A lookup hashes the name, walks down and compares within one leaf. Leaves and branches are shared pointers like the block map's, so a fork shares the table of a directory and its first change copies one path, whatever the size of the directory.
 
-The hash is SipHash under a key drawn when the server starts. With a fixed public hash such as the FNV-1a used before, names that collide can be made in bulk, which is an inference from how such hashes are built and was not tried here; a container could then fill one bucket and make every lookup in that directory a scan, with the lock held. ext4 seeds its directory hash per filesystem and ZFS salts each directory for this reason. The key is not stored: the table is rebuilt from the log at each mount, so the order of a listing differs from mount to mount.
+A listing walks the tree in order, and the offset it hands the kernel is the hash it stopped after, so a name that stays in the directory is listed once however much is added or removed around it. Nothing is kept per open directory. ext4 lists its indexed directories in hash order and uses the hash as the offset for the same reason, and ZFS does the same with part of the hash and a number that tells colliding names apart.
+
+The hash is SipHash under a key drawn when the server starts. With a fixed public hash such as the FNV-1a used before, names that collide can be made in bulk, which is an inference from how such hashes are built and was not tried here; a container could then fill one leaf and make every lookup in that directory a scan, with the lock held. ext4 seeds its directory hash per filesystem and ZFS salts each directory for this reason. The key is not stored: the table is rebuilt from the log at each mount, so the order of a listing differs from mount to mount.
 
 Two alternatives were weighed. A map ordered by name has no collisions to defend, and it has no 64-bit position that survives a change, so listings would need a copy per open directory or a second index by insertion number, as btrfs keeps. The standard library's hash map has no order to resume in. Both would also need an assumption about byte strings that the verifier's library does not prove, where the present table needs only that the hash is a function.
 
@@ -325,8 +370,9 @@ crates/firn-core    verified library
   disk/             device model (trusted), files and block devices (trusted), block checksums
   store/            layout, block allocator, commit, checkpoint, second copy, recovery
 crates/firn-fuse    unverified transport: the FUSE protocol over /dev/fuse and io_uring
-crates/firnfs       unverified shell: CLI, lock, kernel ids, request handlers
+crates/firnfs       unverified shell: CLI, lock, kernel ids, request handlers, upgrades
 snapshotter         unverified containerd snapshotter, in Go
+release             the build of the two programs in containers, and their image
 suites              other people's tests, and long runs, against the mount
 bench               measurements beside ext4
 ```

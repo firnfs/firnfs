@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # fsstress and fsx side by side, round after round. fsx knows what each byte
-# should be. After a round the filesystem is unmounted, or its server killed
-# once the kernel and a commit have everything, and every name, attribute and
-# byte has to be as before.
+# should be. In every second round the server is upgraded all the while, which
+# neither may notice. After a round the filesystem is unmounted, or its server
+# killed once the kernel and a commit have everything, and every name,
+# attribute and byte has to be as before.
 #
 #   sudo suites/soak.sh <firnfs binary> [seconds] [seed]
 . "$(dirname "$0")/rig.sh"
@@ -18,9 +19,15 @@ round() {
         -f setxattr=5 -f fsync=1 -f dread=4 -f dwrite=4 >"$work/stress.log" 2>&1 &
     local stress=$!
     "$ltp/fsx" -q -N 8000 -S "$seed" -l 900000 -o 131072 -C -I -E -B -0 -J -F \
-        "$vol/fsx" >"$work/fsx.log" 2>&1 || { tail -40 "$work/fsx.log"; exit 1; }
+        "$vol/fsx" >"$work/fsx.log" 2>&1 || { tail -40 "$work/fsx.log"; fail "fsx, seed $seed"; }
     wait "$stress" || true
     rm -f "$vol"/fsx*
+}
+
+upgrades() {
+    while "$firnfs" upgrade "$top"; do
+        sleep 0.$((RANDOM % 10))
+    done
 }
 
 # state <file>: access times are left out, they move as files are read
@@ -34,7 +41,16 @@ state() {
 rounds=0
 mkdir "$vol/stress"
 while [ "$SECONDS" -lt "$end" ]; do
-    round
+    if [ $((rounds % 2)) = 0 ]; then
+        round
+    else
+        upgrades 2>"$work/upgrades.log" &
+        upgrading=$!
+        round
+        # still at it: none failed
+        kill "$upgrading" || { cat "$work/upgrades.log"; fail "an upgrade, seed $seed"; }
+        wait "$upgrading" || true
+    fi
     state before
     if [ $((rounds % 2)) = 0 ]; then
         unmount
@@ -47,9 +63,8 @@ while [ "$SECONDS" -lt "$end" ]; do
     serve
     state after
     diff "$work/before.log" "$work/after.log" >"$work/diff.log" || {
-        echo "seed $seed: the tree is not as it was"
         head -40 "$work/diff.log"
-        exit 1
+        fail "seed $seed: the tree is not as it was"
     }
     "$firnfs" check "$top" >/dev/null
     # start over before the image is full

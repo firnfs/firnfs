@@ -23,13 +23,16 @@ Experimental. firnfs passes its tests, other people's test suites with the excep
 ## Features
 
 - Fork a volume in 75 µs, durably, whatever it holds. 1,000 forks of a 30,000-file volume added no measurable memory.
-- Write into a forked 4 GiB file in 0.3 ms. The write copies 8 KiB of block map and no data.
+- Write into a forked 4 GiB file in 0.3 ms. The write copies about 4 KiB of block map and no data.
 - One page cache for all forks: a file read through one fork is in memory when another opens it.
 - Lookups that do not slow down with depth: a fork 30 layers deep answers as fast as one 1 layer deep.
 - Atomic operations, including a write that spans many blocks. Write-then-rename is safe without `fsync`, and all volumes come back from a crash at the same moment in time.
 - A checksum on every block of data and two copies of the metadata, checked when read.
 - Hard links, symlinks, FIFOs, sockets, device nodes, extended attributes, `mmap`, `fallocate` and file locks. `git`, `cargo`, `tar`, SQLite in WAL mode and PostgreSQL run on it.
 - A storage engine with [machine-checked proofs](#what-is-proved), run in CI.
+- Upgrades without unmounting: programs keep their open files and wait for some milliseconds.
+- Built on itself. Each release is compiled in containers whose roots are firnfs forks, and has to match a build on overlayfs byte for byte.
+- One static file of 2.5 MB. Its container image holds that and the snapshotter, and nothing else.
 - FUSE over io_uring on Linux 6.14 and later, with `/dev/fuse` as the fallback.
 
 ## What happens to your data
@@ -47,7 +50,7 @@ The first two rest on the proofs and on the device keeping what it says it flush
 
 ## Getting started
 
-You need Linux 5.17 or later, Rust, and `fusermount3`.
+You need Linux 5.17 or later and Rust. To mount as a user who is not root you also need `fusermount3`.
 
 ```console
 $ cargo build --release
@@ -67,14 +70,32 @@ $ fusermount3 -u /mnt/firn
 
 Only a sealed volume can be forked. Sealing is what lets a fork rely on the files it shares: they cannot change under it. [docs/usage.md](docs/usage.md) has every command and mount option.
 
+### From a container image
+
+```console
+$ cargo static
+$ (cd snapshotter && CGO_ENABLED=0 go build -o ../target/release/firnfs-snapshotter .)
+$ docker build -t firnfs -f release/Dockerfile target/release
+$ mkdir -p /srv/firn
+$ docker run --rm -v /var/lib/firnfs:/data firnfs mkfs /data/disk.img 64G
+$ docker run -d --name firnfs --device /dev/fuse --cap-add SYS_ADMIN \
+      --security-opt apparmor=unconfined -v /var/lib/firnfs:/data \
+      --mount type=bind,src=/srv,dst=/srv,bind-propagation=rshared \
+      firnfs mount /data/disk.img /srv/firn
+$ docker run --rm -v /srv/firn/1:/work alpine touch /work/file
+```
+
+The image is the server and the snapshotter, both static. These are the least privileges the server starts with: [docs/usage.md](docs/usage.md#docker) has the ones that make it fast, and how to upgrade it in place.
+
+CI builds every commit on firnfs. An earlier firnfs serves a filesystem: the image of the last release, or one made on the runner while there is no release. containerd unpacks the Rust and Go toolchains into volumes of it, and the two programs are compiled in forks. They have to equal a build on overlayfs byte for byte, and a second build on the firnfs that came out. In one CI run on x86-64 the two builds on firnfs took 61 and 63 s and the one on overlayfs 65 s, pulls included. [docs/release.md](docs/release.md) has the rest.
+
 ### With containerd
 
 An image layer is a sealed volume and a container is a fork of one. The snapshotter maps containerd's Prepare, Commit and Remove to fork, seal and drop, and unpacks each layer into its volume as one tar stream, with no request per file.
 
 ```console
 $ go build -o firnfs-snapshotter ./snapshotter
-$ firnfs-snapshotter -mount /mnt/firn -root /var/lib/firnfs-snapshotter \
-      -address /run/firnfs-snapshotter.sock
+$ firnfs-snapshotter -mount /mnt/firn
 ```
 
 Add it to `/etc/containerd/config.toml`:
@@ -82,12 +103,12 @@ Add it to `/etc/containerd/config.toml`:
 ```toml
 [proxy_plugins.firnfs]
   type = "snapshot"
-  address = "/run/firnfs-snapshotter.sock"
+  address = "/run/firnfs/snapshotter.sock"
 
 # The same socket unpacks layers: each goes to its volume as one stream.
 [proxy_plugins.firnfs-layers]
   type = "diff"
-  address = "/run/firnfs-snapshotter.sock"
+  address = "/run/firnfs/snapshotter.sock"
 [plugins."io.containerd.service.v1.diff-service"]
   default = ["firnfs-layers", "walking"]
 
@@ -145,11 +166,11 @@ Results collected on a 2-core cloud VM running Linux 6.18, with firnfs over io_u
 
 ## What is proved
 
-`firn-core` holds the trees, writes the log, and recovers after a crash. It is about 17,400 lines of Rust in which the code and statements about the code sit side by side. [Verus](https://github.com/verus-lang/verus) checks the statements when it builds the code:
+`firn-core` holds the trees, writes the log, and recovers after a crash. It is about 19,500 lines of Rust in which the code and statements about the code sit side by side. [Verus](https://github.com/verus-lang/verus) checks the statements when it builds the code:
 
 ```console
 $ cargo verus verify -p firn-core
-verification results:: 588 verified, 0 errors
+verification results:: 657 verified, 0 errors
 ```
 
 Some of what they say:
@@ -162,7 +183,7 @@ Some of what they say:
 - A caller who may not keep a set-uid bit cannot change that file's bytes.
 - A write never touches a block that any file, in any volume, still refers to.
 
-The proofs are stated against a model of about 1,800 lines in `crates/firn-core/src/model`, which is the part to read to judge them. They assume the device behaves as `disk/mod.rs` describes and that nobody can find two inputs with the same BLAKE3 digest. They do not cover the FUSE layer and the server around the engine, about 6,300 lines that are tested and not verified. [docs/proof.md](docs/proof.md) has the full list.
+The proofs are stated against a model of about 1,800 lines in `crates/firn-core/src/model`, which is the part to read to judge them. They assume the device behaves as `disk/mod.rs` describes and that nobody can find two inputs with the same BLAKE3 digest. They do not cover the FUSE layer and the server around the engine, about 8,300 lines that are tested and not verified. [docs/proof.md](docs/proof.md) has the full list.
 
 The tests also crash a simulated device at random points and check what recovery returns, and run thousands of random operations against firnfs and a plain directory side by side.
 
@@ -179,6 +200,7 @@ A volume's tree is a trie with reference-counted nodes. A fork takes a reference
 - [docs/proof.md](docs/proof.md): what is proved, what is assumed, what is not covered
 - [docs/performance.md](docs/performance.md): all measurements and how they were taken
 - [docs/limits.md](docs/limits.md): where firnfs falls short of POSIX, and where it does what POSIX allows and ext4 does not
+- [docs/release.md](docs/release.md): what a release holds, how it is built on firnfs, and which CI job may write what
 - [docs/roadmap.md](docs/roadmap.md): what comes next
 
 ## Building and testing
@@ -189,7 +211,7 @@ $ cargo test --workspace
 $ sudo suites/pjdfstest.sh target/release/firnfs
 ```
 
-`suites/` holds what runs other people's tests and programs on a mount: pjdfstest, xfstests, PostgreSQL with the server killed under it, and a soak that runs for as long as asked. CI runs all four.
+`suites/` holds what runs other people's tests and programs on a mount: pjdfstest, xfstests, PostgreSQL with the server killed under it, a soak that upgrades and kills the server and compares every byte, a run that ages one server and looks for anything it does not give back, and the container image run as the docs say. CI runs all six on every push, on the programs it built on firnfs for the release, and the soak and the ageing run for five hours every week.
 
 Checking the proofs needs Verus `0.2026.12.06.d8ac11a`, with `verus` and `cargo-verus` on `PATH`. A plain `cargo build` ignores the proofs, so Verus is not needed to build or run firnfs.
 
